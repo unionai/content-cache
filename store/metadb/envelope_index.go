@@ -273,6 +273,28 @@ func (idx *EnvelopeIndex) DecodePayload(env *MetadataEnvelope) ([]byte, error) {
 	return idx.codec.DecodePayload(env.Payload, env.ContentEncoding, env.PayloadDigest, env.PayloadSize)
 }
 
+// NeedsRefresh reports whether env has less than half of this index's TTL left.
+// Envelopes without an expiry never need a refresh.
+func (idx *EnvelopeIndex) NeedsRefresh(env *MetadataEnvelope) bool {
+	if idx.defaultTTL <= 0 || env.ExpiresAtUnixMs == 0 {
+		return false
+	}
+	return env.ExpiresAtUnixMs < time.Now().Add(idx.defaultTTL/2).UnixMilli()
+}
+
+// Refresh moves the expiry of an entry that is still in use to a full TTL from
+// now, once less than half of the TTL is left. Entries that keep being used
+// then stay cached instead of expiring and being written again, at the cost of
+// at most one write per entry every half TTL. It reports whether the expiry
+// changed; a missing entry is not an error.
+func (idx *EnvelopeIndex) Refresh(ctx context.Context, key string) (bool, error) {
+	if idx.defaultTTL <= 0 {
+		return false, nil
+	}
+	now := time.Now()
+	return idx.store.ExtendEnvelopeExpiry(ctx, idx.protocol, idx.kind, key, now.Add(idx.defaultTTL/2), now.Add(idx.defaultTTL))
+}
+
 // IsExpired checks if an envelope has expired.
 func IsExpired(env *MetadataEnvelope) bool {
 	if env.ExpiresAtUnixMs == 0 {

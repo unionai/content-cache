@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/unionai/content-cache/store/metadb"
 	"github.com/unionai/content-cache/telemetry"
 	"go.etcd.io/bbolt"
 )
@@ -68,9 +69,11 @@ func (q *BoltQueues) batch(operation string, fn func(*bbolt.Tx) error) error {
 	start := time.Now()
 	var callbackDuration time.Duration
 	var txID int
+	var size int64
 	err := q.db.Batch(func(tx *bbolt.Tx) error {
 		callbackStart := time.Now()
 		txID = tx.ID()
+		size = tx.Size()
 		err := fn(tx)
 		callbackDuration += time.Since(callbackStart)
 		return err
@@ -81,8 +84,7 @@ func (q *BoltQueues) batch(operation string, fn func(*bbolt.Tx) error) error {
 	}
 	telemetry.RecordMetaDBBatch(ctx, operation, outcome, time.Since(start), callbackDuration)
 	if err == nil {
-		stats := q.db.Stats()
-		telemetry.UpdateMetaDBStats(ctx, int64(txID), stats.TxStats.GetWrite(), stats.TxStats.GetWriteTime())
+		metadb.RecordStats(ctx, q.db, txID, size)
 	}
 	return err
 }

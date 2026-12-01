@@ -58,6 +58,14 @@ func (b *readTrackingBody) readCount() int { return b.reads }
 
 func newTestHandler(t *testing.T) (*Handler, *Index, store.Store) {
 	t.Helper()
+	handler, idx, _, cafsStore := newTestHandlerWithEntries(t)
+	return handler, idx, cafsStore
+}
+
+// newTestHandlerWithEntries also returns the envelope index behind the build
+// cache index, so tests can store entries with a shorter TTL.
+func newTestHandlerWithEntries(t *testing.T) (*Handler, *Index, *metadb.EnvelopeIndex, store.Store) {
+	t.Helper()
 
 	tmpDir := t.TempDir()
 	b, err := backend.NewFilesystem(tmpDir)
@@ -76,7 +84,7 @@ func newTestHandler(t *testing.T) (*Handler, *Index, store.Store) {
 	cafsStore := store.NewCAFS(b)
 	handler := NewHandler(idx, cafsStore)
 
-	return handler, idx, cafsStore
+	return handler, idx, entryIndex, cafsStore
 }
 
 func TestHandlerGetMiss(t *testing.T) {
@@ -204,7 +212,7 @@ func TestHandlerLeaderFailureAllowsRetry(t *testing.T) {
 		"/"+actionID+"?output_id="+outputID,
 		errorBody{err: errors.New("injected read failure")},
 	))
-	_, indexErr := idx.Get(t.Context(), actionID)
+	_, _, indexErr := idx.Get(t.Context(), actionID)
 
 	retryRec := httptest.NewRecorder()
 	handler.ServeHTTP(retryRec, httptest.NewRequest(
@@ -287,7 +295,7 @@ func TestIndexGetPut(t *testing.T) {
 	ctx := context.Background()
 
 	// Get non-existent.
-	_, err = idx.Get(ctx, "missing")
+	_, _, err = idx.Get(ctx, "missing")
 	require.ErrorIs(t, err, ErrNotFound)
 
 	// Put and get.
@@ -299,8 +307,9 @@ func TestIndexGetPut(t *testing.T) {
 	}
 	require.NoError(t, idx.Put(ctx, "aa00", entry))
 
-	got, err := idx.Get(ctx, "aa00")
+	got, refresh, err := idx.Get(ctx, "aa00")
 	require.NoError(t, err)
+	require.False(t, refresh)
 	require.Equal(t, entry.OutputID, got.OutputID)
 	require.Equal(t, entry.BlobHash, got.BlobHash)
 	require.Equal(t, entry.Size, got.Size)

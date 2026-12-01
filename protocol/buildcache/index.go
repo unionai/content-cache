@@ -2,6 +2,7 @@ package buildcache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/unionai/content-cache/store/metadb"
@@ -17,16 +18,22 @@ func NewIndex(entries *metadb.EnvelopeIndex) *Index {
 	return &Index{entries: entries}
 }
 
-// Get retrieves the entry for the given actionID.
-func (idx *Index) Get(ctx context.Context, actionID string) (*ActionEntry, error) {
-	var entry ActionEntry
-	if err := idx.entries.GetJSON(ctx, actionID, &entry); err != nil {
+// Get retrieves the entry for the given actionID. The bool reports that less
+// than half of the entry's TTL is left: a caller that uses the entry should
+// Refresh it so it stays cached while builds keep using it.
+func (idx *Index) Get(ctx context.Context, actionID string) (*ActionEntry, bool, error) {
+	data, env, err := idx.entries.GetWithEnvelope(ctx, actionID)
+	if err != nil {
 		if errors.Is(err, metadb.ErrNotFound) {
-			return nil, ErrNotFound
+			return nil, false, ErrNotFound
 		}
-		return nil, err
+		return nil, false, err
 	}
-	return &entry, nil
+	var entry ActionEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return nil, false, err
+	}
+	return &entry, idx.entries.NeedsRefresh(env), nil
 }
 
 // Put stores an entry for the given actionID.
@@ -36,4 +43,10 @@ func (idx *Index) Get(ctx context.Context, actionID string) (*ActionEntry, error
 // as a cache miss and later removed by normal TTL expiry.
 func (idx *Index) Put(ctx context.Context, actionID string, entry *ActionEntry) error {
 	return idx.entries.PutJSON(ctx, actionID, entry, nil)
+}
+
+// Refresh extends the entry's TTL to a full TTL from now if less than half of
+// it is left. It reports whether the TTL changed.
+func (idx *Index) Refresh(ctx context.Context, actionID string) (bool, error) {
+	return idx.entries.Refresh(ctx, actionID)
 }

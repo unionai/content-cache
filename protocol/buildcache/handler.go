@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	contentcache "github.com/unionai/content-cache"
@@ -16,17 +17,31 @@ import (
 	"github.com/unionai/content-cache/telemetry"
 )
 
-const uploadRegistrationTTL = 10 * time.Minute
+const (
+	uploadRegistrationTTL = 10 * time.Minute
+
+	// maxInflightRefreshes bounds the background TTL refreshes. When the
+	// metadata database is slow, refreshes are skipped instead of piling up.
+	maxInflightRefreshes = 64
+)
 
 // Handler implements the build cache HTTP API.
 //
 // GET /buildcache/{actionID}              → streams blob body with X-Output-ID + Content-Length headers
 // PUT /buildcache/{actionID}?output_id=  → stores blob, returns 204
+//
+// A hit, or a PUT of an entry that is already stored, extends the entry's TTL
+// once less than half of it is left, so entries that builds keep using do not
+// expire and get rebuilt and uploaded again.
 type Handler struct {
 	index   *Index
 	store   store.Store
 	logger  *slog.Logger
 	uploads *uploadRegistry
+
+	refreshMu  sync.Mutex
+	refreshing map[string]struct{}
+	refreshes  sync.WaitGroup
 }
 
 // HandlerOption configures a Handler.
@@ -40,10 +55,11 @@ func WithLogger(logger *slog.Logger) HandlerOption {
 // NewHandler creates a new build cache handler.
 func NewHandler(index *Index, store store.Store, opts ...HandlerOption) *Handler {
 	h := &Handler{
-		index:   index,
-		store:   store,
-		logger:  slog.Default(),
-		uploads: newUploadRegistry(uploadRegistrationTTL, nil),
+		index:      index,
+		store:      store,
+		logger:     slog.Default(),
+		uploads:    newUploadRegistry(uploadRegistrationTTL, nil),
+		refreshing: make(map[string]struct{}),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -85,7 +101,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, actionID str
 	ctx := r.Context()
 	logger := h.logger.With("action_id", actionID)
 
-	entry, err := h.index.Get(ctx, actionID)
+	entry, refresh, err := h.index.Get(ctx, actionID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			telemetry.SetCacheResult(r, telemetry.CacheMiss)
@@ -111,6 +127,9 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, actionID str
 		return
 	}
 	defer func() { _ = rc.Close() }()
+	if refresh {
+		h.refreshInBackground(ctx, actionID)
+	}
 
 	telemetry.SetCacheResult(r, telemetry.CacheHit)
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -140,7 +159,7 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, actionID str
 	}
 	defer lease.release()
 
-	entry, err := h.index.Get(ctx, actionID)
+	entry, refresh, err := h.index.Get(ctx, actionID)
 	switch {
 	case err == nil && entry.OutputID == outputID:
 		ref, parseErr := contentcache.ParseBlobRef(entry.BlobHash)
@@ -152,6 +171,9 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, actionID str
 				return
 			}
 			if exists {
+				if refresh {
+					h.refreshInBackground(ctx, actionID)
+				}
 				telemetry.RecordBuildCacheUpload(ctx, telemetry.BuildCacheUploadAlreadyLoaded)
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -213,4 +235,45 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, actionID str
 	logger.Debug("stored build artifact", "output_id", outputID, "size", size)
 	leaderSucceeded = true
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// refreshInBackground extends the TTL of an entry that was just used without
+// making the request wait for a metadata write. Each entry has at most one
+// refresh in flight. When maxInflightRefreshes are running the refresh is
+// skipped, and a later use of the entry tries again.
+func (h *Handler) refreshInBackground(ctx context.Context, actionID string) {
+	h.refreshMu.Lock()
+	_, inflight := h.refreshing[actionID]
+	full := len(h.refreshing) >= maxInflightRefreshes
+	if !inflight && !full {
+		h.refreshing[actionID] = struct{}{}
+	}
+	h.refreshMu.Unlock()
+	if inflight {
+		return
+	}
+	if full {
+		telemetry.RecordBuildCacheRefresh(ctx, telemetry.BuildCacheRefreshSkipped)
+		return
+	}
+
+	// The refresh outlives the request; keep its values but not its cancellation.
+	ctx = context.WithoutCancel(ctx)
+	h.refreshes.Go(func() {
+		defer func() {
+			h.refreshMu.Lock()
+			delete(h.refreshing, actionID)
+			h.refreshMu.Unlock()
+		}()
+		extended, err := h.index.Refresh(ctx, actionID)
+		switch {
+		case err != nil:
+			h.logger.Warn("failed to refresh build cache entry", "action_id", actionID, "error", err)
+			telemetry.RecordBuildCacheRefresh(ctx, telemetry.BuildCacheRefreshError)
+		case extended:
+			telemetry.RecordBuildCacheRefresh(ctx, telemetry.BuildCacheRefreshExtended)
+		default:
+			telemetry.RecordBuildCacheRefresh(ctx, telemetry.BuildCacheRefreshUnchanged)
+		}
+	})
 }
