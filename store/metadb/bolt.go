@@ -90,6 +90,7 @@ func NewBoltDB(opts ...BoltDBOption) *BoltDB {
 
 // Open opens the database at the given path.
 func (b *BoltDB) Open(path string) error {
+	start := time.Now()
 	db, err := bbolt.Open(path, 0o600, &bbolt.Options{
 		Timeout: 1 * time.Second,
 		NoSync:  b.noSync,
@@ -98,9 +99,11 @@ func (b *BoltDB) Open(path string) error {
 		// and writes the whole list back, so commits slow down as the list
 		// grows. The map freelist allocates in constant time, and not writing it
 		// keeps each commit proportional to the data it changes. The cost is a
-		// scan of the live pages on open to rebuild the list.
+		// scan of the live pages on open to rebuild the list; mmapFlags makes
+		// that scan read from memory.
 		FreelistType:   bbolt.FreelistMapType,
 		NoFreelistSync: true,
+		MmapFlags:      mmapFlags,
 	})
 	if err != nil {
 		return fmt.Errorf("opening database: %w", err)
@@ -124,7 +127,7 @@ func (b *BoltDB) Open(path string) error {
 	}
 	b.codec = codec
 
-	b.logger.Debug("opened metadb", "path", path, "noSync", b.noSync)
+	b.logger.Info("opened metadb", "path", path, "noSync", b.noSync, "sizeBytes", size, "duration", time.Since(start))
 	return nil
 }
 
