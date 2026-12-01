@@ -179,6 +179,7 @@ func TestBoltDB_OpenRebuildsFreelist(t *testing.T) {
 		require.NoError(t, db.Open(path))
 		require.True(t, db.DB().NoFreelistSync)
 		require.Equal(t, bbolt.FreelistMapType, db.DB().FreelistType)
+		require.Equal(t, mmapFlags, db.DB().MmapFlags)
 		require.Positive(t, db.DB().Stats().FreePageN)
 		require.NoError(t, db.DB().View(func(tx *bbolt.Tx) error {
 			require.NotNil(t, tx.Bucket(bucket).Get([]byte("key-0000")))
