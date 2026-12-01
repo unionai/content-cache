@@ -93,6 +93,14 @@ func (b *BoltDB) Open(path string) error {
 	db, err := bbolt.Open(path, 0o600, &bbolt.Options{
 		Timeout: 1 * time.Second,
 		NoSync:  b.noSync,
+		// Expiring entries free pages faster than new ones reuse them. With the
+		// default array freelist every commit searches the free pages linearly
+		// and writes the whole list back, so commits slow down as the list
+		// grows. The map freelist allocates in constant time, and not writing it
+		// keeps each commit proportional to the data it changes. The cost is a
+		// scan of the live pages on open to rebuild the list.
+		FreelistType:   bbolt.FreelistMapType,
+		NoFreelistSync: true,
 	})
 	if err != nil {
 		return fmt.Errorf("opening database: %w", err)
@@ -105,7 +113,8 @@ func (b *BoltDB) Open(path string) error {
 		_ = db.Close()
 		return err
 	}
-	b.recordStats(context.Background(), b.currentTxID())
+	txID, size := b.currentTx()
+	b.recordStats(context.Background(), txID, size)
 
 	// Initialize shared codec for envelope operations
 	codec, err := NewEnvelopeCodec()
@@ -123,9 +132,11 @@ func (b *BoltDB) batch(ctx context.Context, operation string, fn func(*bbolt.Tx)
 	start := time.Now()
 	var callbackDuration time.Duration
 	var txID int
+	var size int64
 	err := b.db.Batch(func(tx *bbolt.Tx) error {
 		callbackStart := time.Now()
 		txID = tx.ID()
+		size = tx.Size()
 		err := fn(tx)
 		callbackDuration += time.Since(callbackStart)
 		return err
@@ -136,28 +147,40 @@ func (b *BoltDB) batch(ctx context.Context, operation string, fn func(*bbolt.Tx)
 	}
 	telemetry.RecordMetaDBBatch(ctx, operation, outcome, time.Since(start), callbackDuration)
 	if err == nil {
-		b.recordStats(ctx, txID)
+		b.recordStats(ctx, txID, size)
 	}
 	return err
 }
 
-func (b *BoltDB) currentTxID() int {
+func (b *BoltDB) currentTx() (int, int64) {
 	var txID int
+	var size int64
 	_ = b.db.View(func(tx *bbolt.Tx) error {
 		txID = tx.ID()
+		size = tx.Size()
 		return nil
 	})
-	return txID
+	return txID, size
 }
 
-func (b *BoltDB) recordStats(ctx context.Context, txID int) {
-	stats := b.db.Stats()
-	telemetry.UpdateMetaDBStats(
-		ctx,
-		int64(txID),
-		stats.TxStats.GetWrite(),
-		stats.TxStats.GetWriteTime(),
-	)
+func (b *BoltDB) recordStats(ctx context.Context, txID int, size int64) {
+	RecordStats(ctx, b.db, txID, size)
+}
+
+// RecordStats publishes the statistics of db after write transaction txID,
+// which saw size bytes of data. The s3fifo queues share the database and call
+// it after their own writes.
+func RecordStats(ctx context.Context, db *bbolt.DB, txID int, size int64) {
+	stats := db.Stats()
+	telemetry.UpdateMetaDBStats(ctx, telemetry.MetaDBStats{
+		TxID:         int64(txID),
+		Writes:       stats.TxStats.GetWrite(),
+		WriteTime:    stats.TxStats.GetWriteTime(),
+		SizeBytes:    size,
+		FreeBytes:    int64(stats.FreeAlloc),
+		FreePages:    int64(stats.FreePageN),
+		PendingPages: int64(stats.PendingPageN),
+	})
 }
 
 func (b *BoltDB) createBuckets() error {
@@ -1188,6 +1211,51 @@ func (b *BoltDB) UpdateEnvelope(ctx context.Context, protocol, kind, key string,
 		// Update expiry index
 		return b.updateEnvelopeExpiryIndex(tx, protocol, kind, key, newEnv.ExpiresAtUnixMs)
 	})
+}
+
+// ExtendEnvelopeExpiry moves an envelope's expiry to expiresAt if it currently
+// expires before refreshBefore. Missing envelopes, envelopes without an expiry
+// and envelopes another request already extended are left as they are. It
+// reports whether the expiry changed. Blob refs are not touched.
+func (b *BoltDB) ExtendEnvelopeExpiry(ctx context.Context, protocol, kind, key string, refreshBefore, expiresAt time.Time) (bool, error) {
+	extended := false
+	err := b.batch(ctx, "extend_envelope_expiry", func(tx *bbolt.Tx) error {
+		// bbolt may rerun a batch callback on its own transaction, so start over.
+		extended = false
+		envBucket := tx.Bucket(bucketEnvelopes)
+		if envBucket == nil {
+			return nil
+		}
+		compoundKey := makeEnvelopeKey(protocol, kind, key)
+		val := envBucket.Get(compoundKey)
+		if val == nil {
+			return nil
+		}
+		var env MetadataEnvelope
+		if err := proto.Unmarshal(val, &env); err != nil {
+			return fmt.Errorf("unmarshaling envelope: %w", err)
+		}
+		if env.ExpiresAtUnixMs == 0 || env.ExpiresAtUnixMs >= refreshBefore.UnixMilli() {
+			return nil
+		}
+		env.ExpiresAtUnixMs = expiresAt.UnixMilli()
+		data, err := proto.Marshal(&env)
+		if err != nil {
+			return fmt.Errorf("marshaling envelope: %w", err)
+		}
+		if err := envBucket.Put(compoundKey, data); err != nil {
+			return fmt.Errorf("putting envelope: %w", err)
+		}
+		if err := b.updateEnvelopeExpiryIndex(tx, protocol, kind, key, env.ExpiresAtUnixMs); err != nil {
+			return err
+		}
+		extended = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return extended, nil
 }
 
 // GetEnvelopeBlobRefs returns the blob refs for an envelope key.

@@ -31,7 +31,23 @@ const (
 	BuildCacheUploadAlreadyLoaded    = "already_loaded"
 	BuildCacheUploadLeaderSuccess    = "leader_success"
 	BuildCacheUploadLeaderFailure    = "leader_failure"
+
+	BuildCacheRefreshExtended  = "extended"
+	BuildCacheRefreshUnchanged = "unchanged"
+	BuildCacheRefreshSkipped   = "skipped"
+	BuildCacheRefreshError     = "error"
 )
+
+// MetaDBStats is a snapshot of bbolt statistics taken after a write transaction.
+type MetaDBStats struct {
+	TxID         int64
+	Writes       int64         // cumulative file write calls
+	WriteTime    time.Duration // cumulative time spent writing to disk
+	SizeBytes    int64         // data size up to the highest allocated page
+	FreeBytes    int64         // free and pending pages inside that size
+	FreePages    int64
+	PendingPages int64 // freed by recent transactions, reusable once no reader needs them
+}
 
 // MetricsConfig configures the metrics system. OTLP transport is driven by
 // the standard OTEL_* environment variables (see README); ServiceName and
@@ -62,11 +78,16 @@ type Metrics struct {
 
 	buildCacheUploadsTotal    metric.Int64Counter
 	buildCacheUploadsInflight metric.Int64UpDownCounter
+	buildCacheRefreshesTotal  metric.Int64Counter
 
 	metaDBBatchDuration        metric.Float64Histogram
 	metaDBLastWriteTransaction metric.Int64Gauge
 	metaDBWriteCalls           metric.Int64Gauge
 	metaDBWriteTime            metric.Float64Gauge
+	metaDBSize                 metric.Int64Gauge
+	metaDBFreeBytes            metric.Int64Gauge
+	metaDBFreePages            metric.Int64Gauge
+	metaDBPendingPages         metric.Int64Gauge
 
 	backendRequestDuration metric.Float64Histogram
 	backendRequestsTotal   metric.Int64Counter
@@ -300,6 +321,15 @@ func doInitMetrics(ctx context.Context, cfg MetricsConfig) error {
 		return err
 	}
 
+	buildCacheRefreshesTotal, err := meter.Int64Counter(
+		"content_cache_buildcache_ttl_refreshes_total",
+		metric.WithDescription("Background TTL refreshes of build cache entries in use, by outcome"),
+		metric.WithUnit("{refresh}"),
+	)
+	if err != nil {
+		return err
+	}
+
 	metaDBBatchDuration, err := meter.Float64Histogram(
 		"content_cache_metadb_batch_duration_seconds",
 		metric.WithDescription("bbolt batch duration by operation and phase"),
@@ -332,6 +362,42 @@ func doInitMetrics(ctx context.Context, cfg MetricsConfig) error {
 		"content_cache_metadb_write_time_seconds",
 		metric.WithDescription("Cumulative time bbolt spent writing to disk"),
 		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return err
+	}
+
+	metaDBSize, err := meter.Int64Gauge(
+		"content_cache_metadb_size_bytes",
+		metric.WithDescription("bbolt data size up to the highest allocated page"),
+		metric.WithUnit("By"),
+	)
+	if err != nil {
+		return err
+	}
+
+	metaDBFreeBytes, err := meter.Int64Gauge(
+		"content_cache_metadb_free_bytes",
+		metric.WithDescription("Bytes of free and pending pages inside the bbolt data size"),
+		metric.WithUnit("By"),
+	)
+	if err != nil {
+		return err
+	}
+
+	metaDBFreePages, err := meter.Int64Gauge(
+		"content_cache_metadb_free_pages",
+		metric.WithDescription("bbolt pages free for reuse"),
+		metric.WithUnit("{page}"),
+	)
+	if err != nil {
+		return err
+	}
+
+	metaDBPendingPages, err := meter.Int64Gauge(
+		"content_cache_metadb_pending_pages",
+		metric.WithDescription("bbolt pages freed by recent transactions and not yet reusable"),
+		metric.WithUnit("{page}"),
 	)
 	if err != nil {
 		return err
@@ -612,11 +678,16 @@ func doInitMetrics(ctx context.Context, cfg MetricsConfig) error {
 
 		buildCacheUploadsTotal:    buildCacheUploadsTotal,
 		buildCacheUploadsInflight: buildCacheUploadsInflight,
+		buildCacheRefreshesTotal:  buildCacheRefreshesTotal,
 
 		metaDBBatchDuration:        metaDBBatchDuration,
 		metaDBLastWriteTransaction: metaDBLastWriteTransaction,
 		metaDBWriteCalls:           metaDBWriteCalls,
 		metaDBWriteTime:            metaDBWriteTime,
+		metaDBSize:                 metaDBSize,
+		metaDBFreeBytes:            metaDBFreeBytes,
+		metaDBFreePages:            metaDBFreePages,
+		metaDBPendingPages:         metaDBPendingPages,
 
 		backendRequestDuration: backendRequestDuration,
 		backendRequestsTotal:   backendRequestsTotal,
@@ -917,6 +988,17 @@ func AddBuildCacheUploadsInflight(ctx context.Context, delta int) {
 	globalMetrics.buildCacheUploadsInflight.Add(ctx, int64(delta))
 }
 
+// RecordBuildCacheRefresh records the outcome of a background TTL refresh of a
+// build cache entry.
+func RecordBuildCacheRefresh(ctx context.Context, outcome string) {
+	if globalMetrics == nil {
+		return
+	}
+	globalMetrics.buildCacheRefreshesTotal.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("outcome", outcome),
+	))
+}
+
 // RecordMetaDBBatch records total caller latency and time spent executing the
 // callback inside a bbolt batch transaction.
 func RecordMetaDBBatch(ctx context.Context, operation, outcome string, total, callback time.Duration) {
@@ -935,14 +1017,18 @@ func RecordMetaDBBatch(ctx context.Context, operation, outcome string, total, ca
 	))
 }
 
-// UpdateMetaDBStats publishes cumulative bbolt write statistics.
-func UpdateMetaDBStats(ctx context.Context, txID, writes int64, writeTime time.Duration) {
+// UpdateMetaDBStats publishes bbolt statistics taken after a write transaction.
+func UpdateMetaDBStats(ctx context.Context, stats MetaDBStats) {
 	if globalMetrics == nil {
 		return
 	}
-	globalMetrics.metaDBLastWriteTransaction.Record(ctx, txID)
-	globalMetrics.metaDBWriteCalls.Record(ctx, writes)
-	globalMetrics.metaDBWriteTime.Record(ctx, writeTime.Seconds())
+	globalMetrics.metaDBLastWriteTransaction.Record(ctx, stats.TxID)
+	globalMetrics.metaDBWriteCalls.Record(ctx, stats.Writes)
+	globalMetrics.metaDBWriteTime.Record(ctx, stats.WriteTime.Seconds())
+	globalMetrics.metaDBSize.Record(ctx, stats.SizeBytes)
+	globalMetrics.metaDBFreeBytes.Record(ctx, stats.FreeBytes)
+	globalMetrics.metaDBFreePages.Record(ctx, stats.FreePages)
+	globalMetrics.metaDBPendingPages.Record(ctx, stats.PendingPages)
 }
 
 // RecordBlobTouch records a blob access count increment.

@@ -18,6 +18,7 @@ type EnvelopeStore interface {
 	ListEnvelopeKeys(ctx context.Context, protocol, kind string) ([]string, error)
 	GetEnvelopeBlobRefs(ctx context.Context, protocol, kind, key string) ([]string, error)
 	UpdateEnvelope(ctx context.Context, protocol, kind, key string, fn func(*MetadataEnvelope) (*MetadataEnvelope, error)) error
+	ExtendEnvelopeExpiry(ctx context.Context, protocol, kind, key string, refreshBefore, expiresAt time.Time) (bool, error)
 }
 
 // EnvelopeExpiryStore handles expiry queries for the EnvelopeReaper.
