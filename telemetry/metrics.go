@@ -332,7 +332,7 @@ func doInitMetrics(ctx context.Context, cfg MetricsConfig) error {
 
 	metaDBBatchDuration, err := meter.Float64Histogram(
 		"content_cache_metadb_batch_duration_seconds",
-		metric.WithDescription("bbolt batch duration by operation and phase"),
+		metric.WithDescription("bbolt write transaction duration (batched or immediate) by operation and phase"),
 		metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1),
 	)
@@ -1000,7 +1000,7 @@ func RecordBuildCacheRefresh(ctx context.Context, outcome string) {
 }
 
 // RecordMetaDBBatch records total caller latency and time spent executing the
-// callback inside a bbolt batch transaction.
+// callback inside a bbolt write transaction, batched or immediate.
 func RecordMetaDBBatch(ctx context.Context, operation, outcome string, total, callback time.Duration) {
 	if globalMetrics == nil {
 		return

@@ -131,12 +131,25 @@ func (b *BoltDB) Open(path string) error {
 	return nil
 }
 
+// batch runs fn in a write transaction shared with concurrent callers. bbolt
+// waits up to MaxBatchDelay for the batch to fill.
 func (b *BoltDB) batch(ctx context.Context, operation string, fn func(*bbolt.Tx) error) error {
+	return b.write(ctx, operation, b.db.Batch, fn)
+}
+
+// update runs fn in its own write transaction, without waiting for a batch.
+// Use it for callers that write one entry at a time in a loop, such as
+// eviction and garbage collection, where nothing else can join their batch.
+func (b *BoltDB) update(ctx context.Context, operation string, fn func(*bbolt.Tx) error) error {
+	return b.write(ctx, operation, b.db.Update, fn)
+}
+
+func (b *BoltDB) write(ctx context.Context, operation string, commit func(func(*bbolt.Tx) error) error, fn func(*bbolt.Tx) error) error {
 	start := time.Now()
 	var callbackDuration time.Duration
 	var txID int
 	var size int64
-	err := b.db.Batch(func(tx *bbolt.Tx) error {
+	err := commit(func(tx *bbolt.Tx) error {
 		callbackStart := time.Now()
 		txID = tx.ID()
 		size = tx.Size()
@@ -424,9 +437,10 @@ func (b *BoltDB) PutBlob(ctx context.Context, entry *BlobEntry) error {
 	})
 }
 
-// DeleteBlob removes blob metadata.
+// DeleteBlob removes blob metadata. Eviction and garbage collection delete one
+// blob at a time, so it commits without waiting for a batch.
 func (b *BoltDB) DeleteBlob(ctx context.Context, hash string) error {
-	return b.batch(ctx, "delete_blob", func(tx *bbolt.Tx) error {
+	return b.update(ctx, "delete_blob", func(tx *bbolt.Tx) error {
 		hashBucket := tx.Bucket(bucketBlobsByHash)
 		if hashBucket == nil {
 			return nil

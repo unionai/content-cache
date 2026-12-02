@@ -1,8 +1,10 @@
 package s3fifo
 
 import (
+	"math"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/bbolt"
@@ -32,6 +34,13 @@ func pushHead(t *testing.T, q Queues, queue, hash string) bool {
 	replaced, err := q.PushHead(queue, hash)
 	require.NoError(t, err)
 	return replaced
+}
+
+// ghostAdd adds hash to the ghost set without trimming it.
+func ghostAdd(t *testing.T, q Queues, hash string) {
+	t.Helper()
+	_, err := q.GhostAdd(hash, math.MaxInt)
+	require.NoError(t, err)
 }
 
 func TestPushHeadPopTailFIFO(t *testing.T) {
@@ -80,6 +89,50 @@ func TestPushHeadExistingHashIsIdempotent(t *testing.T) {
 
 	_, err = q.PopTail(QueueSmall)
 	require.ErrorIs(t, err, ErrQueueEmpty)
+}
+
+// Eviction and Remove call these one at a time under the Manager's exclusive
+// lock, so nothing can join their batch: a batch window would only delay
+// every step.
+func TestSerializedWritesDoNotWaitForBatchWindow(t *testing.T) {
+	db := openTestDB(t)
+	q, err := NewBoltQueues(db)
+	require.NoError(t, err)
+	db.MaxBatchDelay = time.Second
+	db.MaxBatchSize = 1000
+
+	steps := []struct {
+		name string
+		run  func() error
+	}{
+		{"PushHead", func() error { _, err := q.PushHead(QueueSmall, "a"); return err }},
+		{"PopTail", func() error { _, err := q.PopTail(QueueSmall); return err }},
+		{"GhostAdd", func() error { _, err := q.GhostAdd("a", 10); return err }},
+		{"GhostRemove", func() error { return q.GhostRemove("a") }},
+		{"Remove", func() error { _, err := q.Remove(QueueMain, "a"); return err }},
+	}
+	for _, step := range steps {
+		start := time.Now()
+		require.NoError(t, step.run(), step.name)
+		require.Less(t, time.Since(start), 500*time.Millisecond, "%s waited for the batch window", step.name)
+	}
+}
+
+func TestPushHeadBatchedUsesBatchWindow(t *testing.T) {
+	db := openTestDB(t)
+	q, err := NewBoltQueues(db)
+	require.NoError(t, err)
+	db.MaxBatchDelay = 200 * time.Millisecond
+	db.MaxBatchSize = 1000
+
+	start := time.Now()
+	_, err = q.PushHeadBatched(QueueSmall, "a")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Since(start), 200*time.Millisecond)
+
+	got, err := q.PopTail(QueueSmall)
+	require.NoError(t, err)
+	require.Equal(t, "a", got)
 }
 
 func TestPopTailEmptyQueue(t *testing.T) {
@@ -138,8 +191,8 @@ func TestGhostContainsAddRemove(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 
-	require.NoError(t, q.GhostAdd("h1"))
-	require.NoError(t, q.GhostAdd("h2"))
+	ghostAdd(t, q, "h1")
+	ghostAdd(t, q, "h2")
 
 	found, err = q.GhostContains("h1")
 	require.NoError(t, err)
@@ -155,15 +208,20 @@ func TestGhostContainsAddRemove(t *testing.T) {
 func TestGhostAddExistingHashIsIdempotent(t *testing.T) {
 	q := newTestQueues(t)
 
-	require.NoError(t, q.GhostAdd("h1"))
-	require.NoError(t, q.GhostAdd("h2"))
-	require.NoError(t, q.GhostAdd("h1"))
-
-	n, err := q.GhostLen()
+	ghostAdd(t, q, "h1")
+	ghostAdd(t, q, "h2")
+	n, err := q.GhostAdd("h1", 2)
 	require.NoError(t, err)
 	require.Equal(t, 2, n, "ghost queue should contain one entry per hash")
 
-	require.NoError(t, q.GhostTrimToMaxSize(1))
+	n, err = q.GhostLen()
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+
+	// Adding "h3" with room for two trims the oldest entry, "h2".
+	n, err = q.GhostAdd("h3", 2)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
 
 	found, err := q.GhostContains("h1")
 	require.NoError(t, err)
@@ -174,17 +232,18 @@ func TestGhostAddExistingHashIsIdempotent(t *testing.T) {
 	require.False(t, found, "oldest ghost entry should be trimmed")
 }
 
-func TestGhostTrimToMaxSize(t *testing.T) {
+func TestGhostAddTrimsToMaxEntries(t *testing.T) {
 	q := newTestQueues(t)
 
-	for _, h := range []string{"a", "b", "c", "d", "e"} {
-		require.NoError(t, q.GhostAdd(h))
+	for _, h := range []string{"a", "b", "c", "d"} {
+		ghostAdd(t, q, h)
 	}
-	n, err := q.GhostLen()
-	require.NoError(t, err)
-	require.Equal(t, 5, n)
 
-	require.NoError(t, q.GhostTrimToMaxSize(3))
+	// The limit can shrink between calls (it follows the main queue's
+	// length), so one add may trim several entries.
+	n, err := q.GhostAdd("e", 3)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
 
 	n, err = q.GhostLen()
 	require.NoError(t, err)
@@ -207,7 +266,7 @@ func TestAdmitGhostHit(t *testing.T) {
 	q := newTestQueues(t)
 
 	// Simulate an eviction: hash ends up in ghost.
-	require.NoError(t, q.GhostAdd("gh1"))
+	ghostAdd(t, q, "gh1")
 
 	// On re-admission (ghost hit): remove from ghost, add to main.
 	admitted, err := q.AdmitGhostHit("gh1")
