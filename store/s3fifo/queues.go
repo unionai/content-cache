@@ -3,6 +3,7 @@
 package s3fifo
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -38,21 +39,27 @@ var (
 // Implementations must be safe to call concurrently.
 type Queues interface {
 	PushHead(queue, hash string) (bool, error)
+	PushHeadBatched(queue, hash string) (bool, error)
 	PopTail(queue string) (string, error)
 	Remove(queue, hash string) (bool, error)
 	Len(queue string) (int, error)
 	ForEach(queue string, fn func(hash string) error) error
 	AdmitGhostHit(hash string) (bool, error)
 	GhostContains(hash string) (bool, error)
-	GhostAdd(hash string) error
+	GhostAdd(hash string, maxEntries int) (int, error)
 	GhostRemove(hash string) error
-	GhostTrimToMaxSize(maxEntries int) error
 	GhostLen() (int, error)
 }
 
 // BoltQueues provides bbolt-backed FIFO queue and ghost set operations for S3-FIFO.
 // All methods are safe to call concurrently (bbolt handles its own locking),
 // but the S3-FIFO Manager serialises mutation calls with its own mutex.
+//
+// Admissions run concurrently, so their writes (PushHeadBatched,
+// AdmitGhostHit) share bbolt batches. Eviction and Remove run one at a time
+// under the Manager's exclusive lock, so every other write commits at once: a
+// batch would make each step wait up to MaxBatchDelay for callers that cannot
+// arrive.
 type BoltQueues struct {
 	db *bbolt.DB
 }
@@ -64,13 +71,23 @@ func NewBoltQueues(db *bbolt.DB) (*BoltQueues, error) {
 	return q, q.createBuckets()
 }
 
+// batch runs fn in a write transaction shared with concurrent callers.
 func (q *BoltQueues) batch(operation string, fn func(*bbolt.Tx) error) error {
+	return q.write(operation, q.db.Batch, fn)
+}
+
+// update runs fn in its own write transaction, without waiting for a batch.
+func (q *BoltQueues) update(operation string, fn func(*bbolt.Tx) error) error {
+	return q.write(operation, q.db.Update, fn)
+}
+
+func (q *BoltQueues) write(operation string, commit func(func(*bbolt.Tx) error) error, fn func(*bbolt.Tx) error) error {
 	ctx := context.Background()
 	start := time.Now()
 	var callbackDuration time.Duration
 	var txID int
 	var size int64
-	err := q.db.Batch(func(tx *bbolt.Tx) error {
+	err := commit(func(tx *bbolt.Tx) error {
 		callbackStart := time.Now()
 		txID = tx.ID()
 		size = tx.Size()
@@ -108,7 +125,19 @@ func (q *BoltQueues) createBuckets() error {
 // Subsequent PopTail calls return older entries first.
 func (q *BoltQueues) PushHead(queue, hash string) (bool, error) {
 	var replaced bool
-	err := q.batch("s3fifo_push_head", func(tx *bbolt.Tx) error {
+	err := q.update("s3fifo_push_head", func(tx *bbolt.Tx) error {
+		var err error
+		replaced, err = txPushHead(tx, queueFwdName(queue), queueRevName(queue), hash)
+		return err
+	})
+	return replaced, err
+}
+
+// PushHeadBatched is PushHead for admissions: concurrent calls share one
+// write transaction and therefore one sync.
+func (q *BoltQueues) PushHeadBatched(queue, hash string) (bool, error) {
+	var replaced bool
+	err := q.batch("s3fifo_push_head_batched", func(tx *bbolt.Tx) error {
 		var err error
 		replaced, err = txPushHead(tx, queueFwdName(queue), queueRevName(queue), hash)
 		return err
@@ -120,7 +149,7 @@ func (q *BoltQueues) PushHead(queue, hash string) (bool, error) {
 // Returns ErrQueueEmpty when the queue has no entries.
 func (q *BoltQueues) PopTail(queue string) (string, error) {
 	var hash string
-	err := q.batch("s3fifo_pop_tail", func(tx *bbolt.Tx) error {
+	err := q.update("s3fifo_pop_tail", func(tx *bbolt.Tx) error {
 		var err error
 		hash, err = txPopTail(tx, queueFwdName(queue), queueRevName(queue))
 		return err
@@ -132,7 +161,7 @@ func (q *BoltQueues) PopTail(queue string) (string, error) {
 // Returns (true, nil) if the hash was present and removed, (false, nil) if absent.
 func (q *BoltQueues) Remove(queue, hash string) (bool, error) {
 	var removed bool
-	err := q.batch("s3fifo_remove", func(tx *bbolt.Tx) error {
+	err := q.update("s3fifo_remove", func(tx *bbolt.Tx) error {
 		removed = false
 		fwd := tx.Bucket(queueFwdName(queue))
 		rev := tx.Bucket(queueRevName(queue))
@@ -226,11 +255,18 @@ func (q *BoltQueues) GhostContains(hash string) (bool, error) {
 	return found, err
 }
 
-// GhostAdd inserts hash into the ghost set with the next sequence number.
-func (q *BoltQueues) GhostAdd(hash string) error {
-	return q.batch("s3fifo_ghost_add", func(tx *bbolt.Tx) error {
+// GhostAdd inserts hash into the ghost set with the next sequence number, then
+// drops the oldest entries until at most maxEntries remain, in one write
+// transaction. It returns the number of entries left in the ghost set.
+func (q *BoltQueues) GhostAdd(hash string, maxEntries int) (int, error) {
+	var count int
+	err := q.update("s3fifo_ghost_add", func(tx *bbolt.Tx) error {
 		ghostBucket := tx.Bucket(bucketGhost)
 		seqBucket := tx.Bucket(bucketGhostBySeq)
+
+		// Stats().KeyN counts committed entries only, so take it before this
+		// transaction changes the bucket and track changes locally.
+		count = seqBucket.Stats().KeyN
 
 		if oldSeq := ghostBucket.Get([]byte(hash)); oldSeq != nil {
 			oldSeqKey := make([]byte, len(oldSeq))
@@ -238,6 +274,7 @@ func (q *BoltQueues) GhostAdd(hash string) error {
 			if err := seqBucket.Delete(oldSeqKey); err != nil {
 				return err
 			}
+			count--
 		}
 
 		seq, err := seqBucket.NextSequence()
@@ -249,13 +286,34 @@ func (q *BoltQueues) GhostAdd(hash string) error {
 		if err := ghostBucket.Put([]byte(hash), seqKey); err != nil {
 			return err
 		}
-		return seqBucket.Put(seqKey, []byte(hash))
+		if err := seqBucket.Put(seqKey, []byte(hash)); err != nil {
+			return err
+		}
+		count++
+
+		for count > maxEntries {
+			oldestSeq, oldestHash := seqBucket.Cursor().First()
+			if oldestSeq == nil {
+				break
+			}
+			oldestSeq = bytes.Clone(oldestSeq)
+			oldestHash = bytes.Clone(oldestHash)
+			if err := seqBucket.Delete(oldestSeq); err != nil {
+				return err
+			}
+			if err := ghostBucket.Delete(oldestHash); err != nil {
+				return err
+			}
+			count--
+		}
+		return nil
 	})
+	return count, err
 }
 
 // GhostRemove removes hash from the ghost set. No-op if not present.
 func (q *BoltQueues) GhostRemove(hash string) error {
-	return q.batch("s3fifo_ghost_remove", func(tx *bbolt.Tx) error {
+	return q.update("s3fifo_ghost_remove", func(tx *bbolt.Tx) error {
 		ghostBucket := tx.Bucket(bucketGhost)
 		seqBucket := tx.Bucket(bucketGhostBySeq)
 
@@ -270,39 +328,6 @@ func (q *BoltQueues) GhostRemove(hash string) error {
 			return err
 		}
 		return seqBucket.Delete(seqKey)
-	})
-}
-
-// GhostTrimToMaxSize evicts the oldest ghost entries until the count is at or
-// below maxEntries. Each trim step is O(1) using the ordered seq index.
-func (q *BoltQueues) GhostTrimToMaxSize(maxEntries int) error {
-	return q.db.Update(func(tx *bbolt.Tx) error {
-		ghostBucket := tx.Bucket(bucketGhost)
-		seqBucket := tx.Bucket(bucketGhostBySeq)
-
-		// Stats().KeyN reflects committed state and does not update within the
-		// current transaction, so we track the count with a local variable.
-		count := seqBucket.Stats().KeyN
-		for count > maxEntries {
-			c := seqBucket.Cursor()
-			seqKey, hashVal := c.First()
-			if seqKey == nil {
-				break
-			}
-			seqKeyCopy := make([]byte, len(seqKey))
-			copy(seqKeyCopy, seqKey)
-			hashCopy := make([]byte, len(hashVal))
-			copy(hashCopy, hashVal)
-
-			if err := seqBucket.Delete(seqKeyCopy); err != nil {
-				return err
-			}
-			if err := ghostBucket.Delete(hashCopy); err != nil {
-				return err
-			}
-			count--
-		}
-		return nil
 	})
 }
 

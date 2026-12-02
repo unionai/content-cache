@@ -48,8 +48,10 @@ type Config struct {
 // Concurrency model:
 //   - Concurrent Admit calls share queueMu and use bbolt's batch API so their
 //     queue writes can commit together. Remove and eviction take queueMu
-//     exclusively while selecting or mutating queue membership. Eviction
-//     releases it between candidates so uploads can proceed during long scans.
+//     exclusively while selecting or mutating queue membership, so their
+//     writes commit immediately: no other queue write can join a batch while
+//     they hold it. Eviction releases it between candidates so uploads can
+//     proceed during long scans.
 //   - A single background goroutine runs MaybeEvict on a ticker and on
 //     inline signals sent by Admit.
 //   - m.mu protects only in-memory byte and length counters. Filesystem and
@@ -164,7 +166,7 @@ func (m *Manager) Admit(ctx context.Context, hash string, size int64) {
 			admitted = true
 		}
 	} else {
-		replaced, err := m.queues.PushHead(QueueSmall, hash)
+		replaced, err := m.queues.PushHeadBatched(QueueSmall, hash)
 		if err != nil {
 			m.queueMu.RUnlock()
 			m.logger.Warn("s3fifo: push to small queue failed", "hash", hash, "error", err)
@@ -609,23 +611,14 @@ func (m *Manager) restorePendingEviction(ctx context.Context, pending *pendingEv
 func (m *Manager) finishPendingEviction(ctx context.Context, pending *pendingEviction) {
 	if pending.addToGhost {
 		m.queueMu.Lock()
-		if err := m.queues.GhostAdd(pending.hash); err != nil {
+		if ghostLen, err := m.queues.GhostAdd(pending.hash, m.ghostMaxEntries()); err != nil {
 			m.logger.Warn("s3fifo: ghost add failed", "hash", pending.hash, "error", err)
 			telemetry.RecordS3FIFOEvictionError(ctx, "ghost", "queue_write")
 		} else {
 			m.mu.Lock()
-			m.ghostLen++
+			m.ghostLen = ghostLen
 			m.mu.Unlock()
 		}
-		ghostMax := m.ghostMaxEntries()
-		if err := m.queues.GhostTrimToMaxSize(ghostMax); err != nil {
-			telemetry.RecordS3FIFOEvictionError(ctx, "ghost", "queue_trim")
-		}
-		m.mu.Lock()
-		if m.ghostLen > ghostMax {
-			m.ghostLen = ghostMax
-		}
-		m.mu.Unlock()
 		m.queueMu.Unlock()
 		telemetry.RecordS3FIFOOneHitEviction(ctx, pending.size)
 	}

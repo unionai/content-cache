@@ -149,7 +149,8 @@ func TestAdmitGhostHitGoesToMain(t *testing.T) {
 	hash := putBlob(t, ctx, mdb, b, "hello world")
 
 	// Simulate: hash was previously evicted to ghost.
-	require.NoError(t, mgr.queues.GhostAdd(hash))
+	_, err := mgr.queues.GhostAdd(hash, ghostFloor)
+	require.NoError(t, err)
 
 	// Re-admission after ghost hit → goes to main.
 	mgr.Admit(ctx, hash, int64(len("hello world")))
@@ -188,6 +189,56 @@ func TestEvictOneHitWonder(t *testing.T) {
 	mgr.mu.Lock()
 	require.Equal(t, int64(0), mgr.smallBytes)
 	mgr.mu.Unlock()
+}
+
+// Eviction makes one decision at a time, so a metadata batch window must not
+// delay any of its writes: popping the tail, deleting the blob's metadata and
+// adding it to the ghost set.
+func TestOneHitEvictionDoesNotWaitForBatchWindow(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	mdb := metadb.NewBoltDB(metadb.WithNoSync(true), metadb.WithBatchDelay(500*time.Millisecond))
+	require.NoError(t, mdb.Open(dir+"/meta.db"))
+	t.Cleanup(func() { require.NoError(t, mdb.Close()) })
+	fsBackend, err := backend.NewFilesystem(dir + "/blobs")
+	require.NoError(t, err)
+	queues, err := NewBoltQueues(mdb.DB())
+	require.NoError(t, err)
+	mgr, err := NewManager(queues, mdb, fsBackend, Config{MaxSize: 5})
+	require.NoError(t, err)
+
+	content := "0123456789"
+	hash := putBlob(t, ctx, mdb, fsBackend, content)
+	mgr.Admit(ctx, hash, int64(len(content)))
+
+	start := time.Now()
+	mgr.maybeEvict(ctx)
+	require.Less(t, time.Since(start), 250*time.Millisecond, "eviction waited for the metadata batch window")
+
+	_, err = mdb.GetBlob(ctx, hash)
+	require.ErrorIs(t, err, metadb.ErrNotFound)
+	inGhost, err := mgr.queues.GhostContains(hash)
+	require.NoError(t, err)
+	require.True(t, inGhost)
+}
+
+func TestOneHitEvictionsKeepGhostWithinLimit(t *testing.T) {
+	ctx := t.Context()
+	mgr, mdb, b := testManager(t, Config{MaxSize: 5, GhostMaxEntries: 2})
+
+	for i := range 4 {
+		content := fmt.Sprintf("blob-%d-0123456789", i)
+		hash := putBlob(t, ctx, mdb, b, content)
+		mgr.Admit(ctx, hash, int64(len(content)))
+		mgr.maybeEvict(ctx)
+
+		n, err := mgr.queues.GhostLen()
+		require.NoError(t, err)
+		require.Equal(t, min(i+1, 2), n)
+		mgr.mu.Lock()
+		require.Equal(t, n, mgr.ghostLen)
+		mgr.mu.Unlock()
+	}
 }
 
 func TestEvictionDeletesOutsideManagerLock(t *testing.T) {
