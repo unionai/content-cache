@@ -153,38 +153,45 @@ func (h *SumdbHandler) handleLatest(w http.ResponseWriter, r *http.Request, logg
 }
 
 // handleLookup handles /sumdb/{name}/lookup/{module}@{version} requests.
-// Cached on 200 responses only.
+//
+// A lookup response embeds a signed tree note. Its signatures depend on the
+// checksum database's current signing keys, so a cached copy can go stale
+// (e.g. after a key rotation the Go toolchain rejects notes signed only with
+// the old key). Always ask upstream first and refresh the cache on 200; only
+// serve the cached copy when upstream is unreachable or returns a 5xx.
 func (h *SumdbHandler) handleLookup(w http.ResponseWriter, r *http.Request, endpoint string, logger *slog.Logger) {
 	telemetry.SetEndpoint(r, "lookup")
 	ctx := r.Context()
 
-	// Try cache first
-	data, err := h.index.Get(ctx, endpoint)
-	if err == nil {
-		logger.Debug("cache hit")
-		telemetry.SetCacheResult(r, telemetry.CacheHit)
-		h.writeResponse(w, data, "text/plain; charset=utf-8", http.StatusOK)
+	data, contentType, statusCode, err := h.upstream.Fetch(ctx, endpoint)
+	if err == nil && statusCode < http.StatusInternalServerError {
+		telemetry.SetCacheResult(r, telemetry.CacheMiss)
+		if statusCode == http.StatusOK {
+			if err := h.index.Put(ctx, endpoint, data); err != nil {
+				logger.Error("failed to cache lookup", "error", err)
+			}
+		}
+		h.writeResponse(w, data, contentType, statusCode)
 		return
 	}
 
-	// Fetch from upstream
-	logger.Debug("cache miss, fetching from upstream")
-	telemetry.SetCacheResult(r, telemetry.CacheMiss)
-
-	data, contentType, statusCode, err := h.upstream.Fetch(ctx, endpoint)
 	if err != nil {
-		logger.Error("upstream fetch failed", "error", err)
+		logger.Warn("upstream lookup failed, trying cache", "error", err)
+	} else {
+		logger.Warn("upstream lookup returned server error, trying cache", "status", statusCode)
+	}
+
+	cached, cacheErr := h.index.Get(ctx, endpoint)
+	if cacheErr == nil {
+		telemetry.SetCacheResult(r, telemetry.CacheHit)
+		h.writeResponse(w, cached, "text/plain; charset=utf-8", http.StatusOK)
+		return
+	}
+
+	if err != nil {
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
-
-	// Cache only 200 responses
-	if statusCode == http.StatusOK {
-		if err := h.index.Put(ctx, endpoint, data); err != nil {
-			logger.Error("failed to cache lookup", "error", err)
-		}
-	}
-
 	h.writeResponse(w, data, contentType, statusCode)
 }
 
