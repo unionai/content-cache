@@ -228,7 +228,7 @@ updating only the cache server does not update clients.
 
 ### Implemented
 - **GOPROXY Protocol**: Full support for Go module proxy protocol (`/@v/list`, `.info`, `.mod`, `.zip`)
-- **Go Checksum Database Proxy**: Caches `sum.golang.org` lookups at `/sumdb/` (also accessible at `/goproxy/sumdb/`); entries never expire since they are cryptographically immutable
+- **Go Checksum Database Proxy**: Proxies `sum.golang.org` at `/sumdb/` (also accessible at `/goproxy/sumdb/`); tiles are immutable and served from cache, lookups always go to upstream first (their signed tree notes change when the checksum database rotates keys) and fall back to the cached copy only if upstream is unavailable
 - **Go Build Cache (GOCACHEPROG)**: `cacheprog` subcommand implements the `GOCACHEPROG` protocol, backed by the `/buildcache/` HTTP endpoint — enables shared, persistent build artifact caching across CI runners and developer machines
 - **HTTP Build Cache (sccache / Gradle)**: Generic HTTP build cache at `/{httpcache-prefix}/` (default `/httpcache/`) — compatible with sccache's HTTP storage backend and Gradle's `HttpBuildCache`. Both tools use the same simple `GET`/`PUT` protocol: `GET` returns the cached blob or 404, `PUT` stores a blob keyed by an arbitrary string. No upstream fetch; this is a write-through cache only.
 - **NPM Registry Protocol**: Complete NPM registry support with tarball caching and integrity verification
