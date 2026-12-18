@@ -52,35 +52,96 @@ func TestSumdbHandler_Latest(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "go.sum database tree")
 }
 
-func TestSumdbHandler_Lookup_Cached(t *testing.T) {
+func TestSumdbHandler_Lookup_AlwaysAsksUpstream(t *testing.T) {
 	var callCount atomic.Int32
+	var body atomic.Value
+	body.Store("123\ngithub.com/example/pkg v1.0.0 h1:abc123=\n\n— sum.golang.org oldsig\n")
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		callCount.Add(1)
 		assert.Equal(t, "/lookup/github.com/example/pkg@v1.0.0", r.URL.Path)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(body.Load().(string)))
+	}))
+	defer upstream.Close()
+
+	h := newTestSumdbHandler(t, upstream)
+	path := "/sumdb/sum.golang.org/lookup/github.com/example/pkg@v1.0.0"
+
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, path, nil))
+	require.Equal(t, http.StatusOK, rec1.Code)
+	require.Contains(t, rec1.Body.String(), "oldsig")
+
+	// Upstream re-signs the note (e.g. key rotation); the stale cached copy must not be served.
+	body.Store("123\ngithub.com/example/pkg v1.0.0 h1:abc123=\n\n— sum.golang.org newsig\n")
+
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, path, nil))
+	require.Equal(t, http.StatusOK, rec2.Code)
+	require.Equal(t, int32(2), callCount.Load())
+	require.Contains(t, rec2.Body.String(), "newsig")
+}
+
+func TestSumdbHandler_Lookup_FallsBackToCacheOnUpstreamError(t *testing.T) {
+	var fail atomic.Bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("123\ngithub.com/example/pkg v1.0.0 h1:abc123=\n"))
 	}))
 	defer upstream.Close()
 
 	h := newTestSumdbHandler(t, upstream)
+	path := "/sumdb/sum.golang.org/lookup/github.com/example/pkg@v1.0.0"
 
-	// First request - cache miss
-	req1 := httptest.NewRequest(http.MethodGet, "/sumdb/sum.golang.org/lookup/github.com/example/pkg@v1.0.0", nil)
 	rec1 := httptest.NewRecorder()
-	h.ServeHTTP(rec1, req1)
-
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, path, nil))
 	require.Equal(t, http.StatusOK, rec1.Code)
-	require.Equal(t, int32(1), callCount.Load())
 
-	// Second request - cache hit
-	req2 := httptest.NewRequest(http.MethodGet, "/sumdb/sum.golang.org/lookup/github.com/example/pkg@v1.0.0", nil)
+	fail.Store(true)
+
 	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, req2)
-
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, path, nil))
 	require.Equal(t, http.StatusOK, rec2.Code)
-	require.Equal(t, int32(1), callCount.Load()) // Still 1, served from cache
 	require.Equal(t, rec1.Body.String(), rec2.Body.String())
+}
+
+func TestSumdbHandler_Lookup_UpstreamErrorWithoutCache(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+
+	h := newTestSumdbHandler(t, upstream)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sumdb/sum.golang.org/lookup/github.com/example/pkg@v1.0.0", nil))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+}
+
+func TestSumdbHandler_Lookup_NotFound_NotCached(t *testing.T) {
+	var callCount atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount.Add(1)
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	h := newTestSumdbHandler(t, upstream)
+	path := "/sumdb/sum.golang.org/lookup/github.com/example/missing@v1.0.0"
+
+	for range 2 {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusNotFound, rec.Code)
+	}
+	require.Equal(t, int32(2), callCount.Load())
 }
 
 func TestSumdbHandler_Tile_Cached(t *testing.T) {
